@@ -241,6 +241,33 @@ class TestCheck(Base):
         self.assertNotIn("gate-motion", self.overrides())
 
 
+class TestCheckConnectors(Base):
+    def run_check(self, conns):
+        reg = self.registry()
+        reg["connectors"] = conns
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        return gr.check()[0]
+
+    def test_example_connectors_are_clean(self):
+        self.assertEqual([p for p in self.run_check(self.registry()["connectors"]) if "connector" in p], [])
+
+    def test_bad_gate(self):
+        probs = self.run_check([{"name": "Neon", "gate": "nope", "route": "toggle", "ids": []}])
+        self.assertTrue(any("Neon" in p and "gate" in p for p in probs))
+
+    def test_bad_route(self):
+        probs = self.run_check([{"name": "Neon", "gate": "gate-data", "route": "wat", "ids": []}])
+        self.assertTrue(any("Neon" in p and "route" in p for p in probs))
+
+    def test_cli_route_without_cli(self):
+        probs = self.run_check([{"name": "Neon", "gate": "gate-data", "route": "cli", "ids": []}])
+        self.assertTrue(any("Neon" in p and "cli" in p for p in probs))
+
+    def test_missing_gate_is_allowed(self):
+        probs = self.run_check([{"name": "Neon", "route": "toggle", "ids": []}])
+        self.assertEqual([p for p in probs if "connector" in p], [])
+
+
 class TestDoubled(Base):
     """A keep_visible skill that is also in a family costs context twice: in the listing and in its gate."""
 
@@ -364,6 +391,12 @@ class TestConnectorsText(unittest.TestCase):
         self.assertNotIn("never turn them on", t)
         self.assertIn("turn it off before the task ends", t)
 
+    def test_missing_gate_omits_via(self):
+        t = gr.connectors_text({"connectors": [{"name": "Neon", "route": "cli", "cli": "npx neonctl", "ids": []}]})
+        self.assertIn("`npx neonctl`", t)
+        self.assertNotIn("via", t)
+        self.assertNotIn("?", t)
+
     def test_empty_gives_no_line(self):
         self.assertEqual(gr.connectors_text({"connectors": []}), "")
         self.assertEqual(gr.connectors_text({}), "")
@@ -405,6 +438,78 @@ class TestRecordConnector(Base):
         self.assertEqual(state["managed_overrides"], {"x": None})
         self.assertEqual(state["installed_at"], "t")
         self.assertIn("Vercel", state["connectors_on"])
+
+    def test_off_pops_raw_arg_key_case_insensitive(self):
+        gr.write_json(gr.paths()["state"], {"connectors_on": {"linear": {"session": "s"}, "Vercel": {"session": "s"}}})
+        gr.record_connector(toggle("LINEAR", False))
+        gr.record_connector(toggle("vercel", False))
+        self.assertEqual(self.on(), {})
+
+    def test_on_unknown_overwrites_case_variant_key(self):
+        gr.write_json(gr.paths()["state"], {"connectors_on": {"linear": {"session": "old"}}})
+        gr.record_connector(toggle("Linear", True, session="new"))
+        self.assertEqual(list(self.on()), ["linear"])
+        self.assertEqual(self.on()["linear"]["session"], "new")
+
+    def test_leak_same_session_recent_skipped_old_reported(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+        def st(delta):
+            return {"connectors_on": {"Vercel": {"session": "s1", "cwd": "C:/r/owl",
+                                                 "at": (now - delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")}}}
+        self.assertEqual(gr.leak_lines(st(timedelta(hours=1)), "s1", now=now), [])
+        self.assertEqual(len(gr.leak_lines(st(timedelta(hours=13)), "s1", now=now)), 1)
+        self.assertEqual(len(gr.leak_lines(st(timedelta(hours=1)), "other", now=now)), 1)
+        bad = {"connectors_on": {"Vercel": {"session": "s1", "at": "garbage"}}}
+        self.assertEqual(len(gr.leak_lines(bad, "s1", now=now)), 1)
+
+    def test_leak_line_mentions_connector_off(self):
+        gr.record_connector(toggle("Vercel", True, session="old"))
+        line = gr.leak_lines(gr.read_json(gr.paths()["state"], {}), "new")[0]
+        self.assertIn('connector-off "Vercel"', line)
+        self.assertIn(str(gr.paths()["data"] / "greenroom.py"), line)
+        self.assertTrue(line.endswith("tell the user in one line."))
+
+    def test_connector_off_command(self):
+        gr.record_connector(toggle("Vercel", True))
+        code, out = self.cli(["connector-off", "vercel"])
+        self.assertEqual(code, 0)
+        self.assertIn("Vercel", out)
+        self.assertEqual(self.on(), {})
+        code, out = self.cli(["connector-off", "vercel"])
+        self.assertIn("not recorded", out)
+
+    def test_connector_off_keeps_other_state(self):
+        gr.write_json(gr.paths()["state"], {"managed_overrides": {"x": None}, "installed_at": "t",
+                                            "connectors_on": {"Vercel": {}, "Neon": {}}})
+        self.cli(["connector-off", "VERCEL"])
+        state = gr.read_json(gr.paths()["state"], {})
+        self.assertEqual(state["installed_at"], "t")
+        self.assertEqual(list(state["connectors_on"]), ["Neon"])
+
+    def test_build_keeps_keys_written_meanwhile(self):
+        skill(self.tmp, "gsap-scroll", "Build GSAP scroll animations with ScrollTrigger and spring easing.")
+        orig_read = gr.read_json
+        state_path = gr.paths()["state"]
+        first = []
+
+        def reading(path, default):
+            out = orig_read(path, default)
+            if path == state_path and not first:
+                first.append(1)  # another writer lands right after build() read the state
+                gr.write_json(path, {"managed_overrides": {}, "connectors_on": {"Vercel": {"session": "z"}},
+                                     "installed_at": "t"})
+            return out
+        gr.read_json = reading
+        try:
+            gr.sync()
+        finally:
+            gr.read_json = orig_read
+        state = orig_read(state_path, {})
+        self.assertIn("Vercel", state.get("connectors_on", {}))
+        self.assertEqual(state.get("installed_at"), "t")
+        self.assertTrue(state["managed_overrides"])
 
     def test_malformed_payload_does_not_raise(self):
         for payload in ({}, {"tool_input": None}, {"tool_input": {"connector": 5, "enabled": True}},
@@ -488,6 +593,33 @@ class TestInstallConnectors(Base):
         self.assertEqual(new["connectors"], example["connectors"])
         self.assertEqual(new["notes"], ["mine"])
         self.assertIn("connectors", buf.getvalue())
+
+    def test_merge_translates_gate_to_users_family(self):
+        reg = self.registry()
+        reg.pop("connectors", None)
+        for f in reg["families"]:
+            if f["id"] == "data":
+                f["gate"] = "my-data"
+            if f["id"] == "infra":
+                f["gate"] = "my-infra"
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            install.install(self.args())
+        by = {c["name"]: c for c in self.registry()["connectors"]}
+        self.assertEqual(by["Neon"]["gate"], "my-data")
+        self.assertEqual(by["Vercel"]["gate"], "my-infra")
+
+    def test_merge_drops_gate_when_family_missing(self):
+        reg = self.registry()
+        reg.pop("connectors", None)
+        reg["families"] = [f for f in reg["families"] if f["id"] != "data"]
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            install.install(self.args())
+        by = {c["name"]: c for c in self.registry()["connectors"]}
+        self.assertIn("Neon", by)
+        self.assertNotIn("gate", by["Neon"])
+        self.assertEqual(by["Vercel"]["gate"], "gate-infra")
 
     def test_registry_with_connectors_untouched(self):
         reg = self.registry()

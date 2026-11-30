@@ -21,7 +21,8 @@ The registry gets a `connectors` list. Neon and Supabase use route `cli`: never 
 ## Consequences
 
 - The switch is still executed by the model. greenroom does not enforce it; it states the rule in the map and detects the failure.
-- A leak is caught at the next session start, not when it happens. Resume and compact re-run SessionStart in the same session, so entries from the same session are not leaks.
+- A leak is caught at the next session start, not when it happens. Resume and compact re-run SessionStart in the same session, so entries from the same session are not leaks until they are 12 hours old.
+- A failed tool call fires no PostToolUse, so a stale entry (connector switched off outside the tool, or gone) cannot clear itself; `greenroom.py connector-off <name>` removes it, and the LEAK line names that command.
 - The PostToolUse matcher now includes the connector tool; a reinstall updates it in place, and adds `connectors` to a registry that lacks the key.
 
 ## Sources

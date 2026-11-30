@@ -119,6 +119,22 @@ def dry_run(reg: dict) -> None:
         print(f"\n{k} ({len(by[k])})\n  " + ", ".join(by[k]))
 
 
+def translate_connectors(example: dict, mine: dict) -> list:
+    """Example connectors with each `gate` mapped through the family id to the user's own gate; dropped if the user has no such family."""
+    id_of = {f.get("gate"): f.get("id") for f in example.get("families", []) if isinstance(f, dict)}
+    gate_of = {f.get("id"): f.get("gate") for f in mine.get("families", []) if isinstance(f, dict)}
+    out = []
+    for c in example["connectors"]:
+        c = dict(c)
+        gate = gate_of.get(id_of.get(c.get("gate")))
+        if gate:
+            c["gate"] = gate
+        else:
+            c.pop("gate", None)
+        out.append(c)
+    return out
+
+
 def install(args) -> int:
     p = gr.paths()
     src_reg = Path(args.registry) if args.registry else HERE / "registry.example.json"
@@ -145,7 +161,7 @@ def install(args) -> int:
         mine = gr.read_json(p["registry"], None)
         example = gr.read_json(src_reg, {})
         if isinstance(mine, dict) and "connectors" not in mine and "connectors" in example:
-            mine["connectors"] = example["connectors"]
+            mine["connectors"] = translate_connectors(example, mine)
             gr.write_json(p["registry"], mine)
             print("registry: added the `connectors` key from the example (heavy claude.ai connectors)")
     shutil.copy2(HERE / "greenroom.py", p["data"] / "greenroom.py")

@@ -13,6 +13,7 @@ Commands
   posttool   PostToolUse hook (Bash|PowerShell): run sync after `skills add/remove` or plugin changes
   status     human-readable summary
   prompt     UserPromptSubmit hook: log which gates the prompt matches by keyword (never the text); prints nothing
+  connector-off <name>   forget a connector recorded as left on (case-insensitive); for stale LEAK lines
   usage      [--since YYYY-MM-DD | --all] [--verbose] [--json] measure from the transcripts whether the gates are
              used; by default since the install (the first session that got the map)
 
@@ -315,7 +316,12 @@ def build(reg: dict, inv: dict) -> list:
     if json.dumps(ov, sort_keys=True) != original:
         settings["skillOverrides"] = dict(sorted(ov.items()))
         write_json(p["settings"], settings)
-        write_json(p["state"], state)
+        # Re-read right before writing: other writers (connectors_on, installed_at) may have landed meanwhile.
+        fresh = read_json(p["state"], {"managed_overrides": {}})
+        if not isinstance(fresh, dict):
+            fresh = {}
+        fresh["managed_overrides"] = managed
+        write_json(p["state"], fresh)
     return notes
 
 
@@ -382,6 +388,16 @@ def check() -> tuple:
         d for d, fm in inv.items()
         if state_of(fm, ov) in HIDDEN and d not in covered and d not in gates
     ]
+    for c in reg.get("connectors") or []:
+        if not isinstance(c, dict):
+            continue
+        cname = c.get("name", "?")
+        if c.get("gate") is not None and c.get("gate") not in gates:
+            problems.append(f"connector {cname}: gate {c.get('gate')} is not a family gate")
+        if c.get("route") not in ("cli", "toggle"):
+            problems.append(f"connector {cname}: route must be cli or toggle, not {c.get('route')}")
+        elif c.get("route") == "cli" and not c.get("cli"):
+            problems.append(f"connector {cname}: route cli needs a `cli` value")
     offs = [k for k, v in ov.items() if v == "off"]
     if offs:
         problems.append(f"{len(offs)} skills are 'off' (gone from the user's / menu): {', '.join(offs[:10])}")
@@ -442,7 +458,7 @@ def connectors_text(reg: dict) -> str:
     tog = [c for c in conns if c.get("route") == "toggle"]
     parts = []
     if cli:
-        how = ", ".join(f"`{c.get('cli', 'the CLI')}` via `{c.get('gate', '?')}`" for c in cli)
+        how = ", ".join(f"`{c.get('cli', 'the CLI')}`" + (f" via `{c['gate']}`" if c.get("gate") else "") for c in cli)
         parts.append(f"{', '.join(c['name'] for c in cli)} -> never turn them on; use the CLI from their gate ({how}).")
     if tog:
         parts.append(f"{', '.join(c['name'] for c in tog)} -> if a task needs one, turn it on with "
@@ -454,17 +470,41 @@ def connectors_text(reg: dict) -> str:
             + " ".join(parts))
 
 
-def leak_lines(state: dict, session_id) -> list:
-    """One LEAK line per connector left on by a different session."""
+LEAK_SAME_SESSION_HOURS = 12
+
+
+def entry_age_hours(at, now):
+    """Hours since the ISO "Z" timestamp `at`; None when it cannot be parsed."""
+    from datetime import datetime, timezone
+    try:
+        when = datetime.strptime(str(at), "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        try:
+            when = datetime.strptime(str(at), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return (now - when).total_seconds() / 3600
+
+
+def leak_lines(state: dict, session_id, now=None) -> list:
+    """One LEAK line per connector left on by a different session, or by this one more than 12 hours ago."""
+    from datetime import datetime, timezone
+    now = now or datetime.now(timezone.utc)
+    script = paths()["data"] / "greenroom.py"
     out = []
     for name, e in (state.get("connectors_on") or {}).items():
-        if not isinstance(e, dict) or e.get("session") == session_id:
+        if not isinstance(e, dict):
             continue
+        if e.get("session") == session_id:
+            age = entry_age_hours(e.get("at"), now)
+            if age is not None and age < LEAK_SAME_SESSION_HOURS:
+                continue
         day = str(e.get("at", ""))[:10] or "unknown date"
         repo = Path(str(e.get("cwd") or "")).name or "unknown"
         out.append(f"LEAK: {name} was turned on by an earlier session ({day}, repo {repo}) and never turned off, "
                    "so it is on in this session too. Turn it off now with set_session_connector_enabled unless "
-                   "this request needs it; tell the user in one line.")
+                   "this request needs it; if the tool fails or the connector no longer exists, run "
+                   f'`python "{script}" connector-off "{name}"`; tell the user in one line.')
     return out
 
 
@@ -525,19 +565,24 @@ def record_connector(payload) -> None:
             return
         arg = arg.strip()
         name = arg
+        known = False
         for c in load_registry().get("connectors", []):
             if isinstance(c, dict) and (arg.lower() == str(c.get("name", "")).lower() or arg in (c.get("ids") or [])):
                 name = c["name"]
+                known = True
                 break
         p = paths()["state"]
         state = read_json(p, {"managed_overrides": {}})
         on = state.setdefault("connectors_on", {})
         if inp.get("enabled") is True:
+            if not known:
+                name = next((k for k in on if k.lower() == arg.lower()), name)
             on[name] = {"session": payload.get("session_id"),
                         "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
                         "cwd": payload.get("cwd")}
         elif inp.get("enabled") is False:
-            on.pop(name, None)
+            for k in [k for k in on if k == name or k.lower() == arg.lower()]:
+                on.pop(k, None)
         else:
             return
         write_json(p, state)
@@ -1136,6 +1181,20 @@ def main(argv: list) -> int:
             notes = sync()
             if notes:
                 print(hook_output("PostToolUse", "greenroom updated the skill map: " + "; ".join(notes[:15])))
+        return 0
+    if cmd == "connector-off":
+        want = argv[2].strip().lower() if len(argv) > 2 else ""
+        p = paths()["state"]
+        state = read_json(p, {"managed_overrides": {}})
+        on = state.get("connectors_on") if isinstance(state, dict) else None
+        gone = [k for k in (on or {}) if want and k.lower() == want]
+        if not gone:
+            print(f"not recorded: {argv[2] if len(argv) > 2 else ''}")
+            return 0
+        for k in gone:
+            on.pop(k)
+        write_json(p, state)
+        print("removed: " + ", ".join(gone))
         return 0
     if cmd == "prompt":
         # Measures, so it must not change what it measures: prints nothing, injects no context, never fails.

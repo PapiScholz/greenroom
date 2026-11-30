@@ -147,7 +147,7 @@ Some claude.ai connectors (Neon, Vercel, Supabase, Resend) load dozens of tool d
 - **Why a toggle.** The desktop app's per-account connector switch is the only one that works: `disabledMcpServers` in `~/.claude.json` is ignored by the desktop app for claude.ai connectors (only the CLI honors it), so greenroom does not write that file. The model flips the switch with `set_session_connector_enabled`, and the switch is also the default for new sessions.
 - **Route `cli`.** Never turn the connector on; use its CLI from its gate (`npx neonctl`, `npx supabase`).
 - **Route `toggle`.** Turn it on when a task needs it and off before the task ends.
-- **The leak line.** The `posttool` hook records connectors turned on (`connectors_on` in `state.json`) and forgets them when turned off. If a later session starts with one still on, the map adds a `LEAK:` line telling the model to turn it off and to say so in one line. `status` lists them too.
+- **The leak line.** The `posttool` hook records connectors turned on (`connectors_on` in `state.json`) and forgets them when turned off. If a later session starts with one still on, the map adds a `LEAK:` line telling the model to turn it off and to say so in one line. An entry from the same session only counts as a leak after 12 hours (resume and compact re-run the hook in the same session). If the entry is stale because the connector was switched off outside the tool or no longer exists, `python greenroom.py connector-off <name>` removes it (the LEAK line carries the exact command). `status` lists them too.
 
 Each item is `{"name", "gate", "route", "cli", "ids"}`; a connector is matched by name (any case) or by an id in `ids`. See [ADR-0003](docs/adr/0003-heavy-connectors-behind-gates.md).
 
