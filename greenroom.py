@@ -11,6 +11,8 @@ Commands
   check      exit 1 if any hidden skill has no gate (an orphan) or a gate is broken
   session    SessionStart hook: run sync, then print the map as additionalContext
   posttool   PostToolUse hook (Bash|PowerShell): run sync after `skills add/remove` or plugin changes
+  pretool    PreToolUse hook (Edit|Write|MultiEdit|Bash|PowerShell): block once per session and gate an edit to a UI file
+             (registry `guard`) when its gate was not opened or none of its sub-skills was read; shell writes only warn
   status     human-readable summary
   prompt     UserPromptSubmit hook: log which gates the prompt matches by keyword (never the text); prints nothing
   connector-off <name>   forget a connector recorded as left on (case-insensitive); for stale LEAK lines
@@ -378,6 +380,7 @@ def check() -> tuple:
         appendix = paths()["skills"] / fam["gate"] / "references" / "skills-added.md"
         if fam.get("manual") and appendix.is_file():
             text += appendix.read_text(encoding="utf-8")
+        problems.extend(f"[{fam['id']}] {x}" for x in guard_problems(fam))
         for s in fam["skills"]:
             covered[s] = fam["id"]
             if s not in inv:
@@ -1131,6 +1134,198 @@ def usage_text(r: dict, verbose: bool = False) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- UI gate check (PreToolUse)
+
+EDIT_TOOLS = ("Write", "Edit", "MultiEdit")
+GUARD_STATE_HOURS = 48
+SHELL_WRITE_RE = re.compile(
+    r"(?<![-=])>(?!>?\s*(?:/dev/null|&\d|\$null|nul\b))|(?<![\w-])tee(?![\w-])|\bsed\s+(?:-\S+\s+)*-i|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item"
+    r"|(?<![\w-])(?:cp|mv)\s|open\(|write_text|writeFileSync|WriteAllText", re.I)
+SHELL_TOKEN_RE = re.compile(r"[^\s\"'`<>|;&()]+")
+
+
+def guard_problems(fam: dict) -> list:
+    """What is wrong with the optional `guard` of one family (empty when absent or fine)."""
+    g = fam.get("guard")
+    if g is None:
+        return []
+    if not isinstance(g, dict):
+        return ["guard must be an object"]
+
+    def exts(v):
+        return isinstance(v, list) and all(isinstance(e, str) and e.startswith(".") for e in v)
+
+    out = []
+    if "extensions" in g and not exts(g["extensions"]):
+        out.append("guard.extensions must be a list of strings starting with '.'")
+    if "content" in g:
+        c = g["content"]
+        if not isinstance(c, dict):
+            out.append("guard.content must be an object with extensions and patterns")
+        else:
+            if not exts(c.get("extensions")):
+                out.append("guard.content.extensions must be a list of strings starting with '.'")
+            pats = c.get("patterns")
+            if not isinstance(pats, list) or not all(isinstance(p, str) for p in pats):
+                out.append("guard.content.patterns must be a list of regex strings")
+            else:
+                for p in pats:
+                    try:
+                        re.compile(p)
+                    except re.error as e:
+                        out.append(f"guard.content pattern {p!r} does not compile: {e}")
+    return out
+
+
+def guard_suffix(path: str) -> str:
+    return os.path.splitext(str(path))[1].lower()
+
+
+def guard_new_text(tool_name: str, inp: dict) -> str:
+    """The text an edit tool is about to write: Write content, Edit new_string, every MultiEdit new_string."""
+    def s(v):
+        return v if isinstance(v, str) else ""
+    if tool_name == "Write":
+        return s(inp.get("content"))
+    if tool_name == "Edit":
+        return s(inp.get("new_string"))
+    edits = inp.get("edits")
+    return "\n".join(s(e.get("new_string")) for e in edits if isinstance(e, dict)) if isinstance(edits, list) else ""
+
+
+def guard_families(reg: dict, path: str, text: str) -> list:
+    """The families whose `guard` matches a file: its extension is listed, or it is a content-extension file whose
+    new text matches a content pattern. Each family is judged on its own."""
+    suffix = guard_suffix(path)
+    out = []
+    for fam in families(reg):
+        g = fam.get("guard")
+        if not isinstance(g, dict) or guard_problems(fam):
+            continue
+        if suffix in [e.lower() for e in g.get("extensions") or []]:
+            out.append(fam)
+            continue
+        c = g.get("content")
+        if isinstance(c, dict) and suffix in [e.lower() for e in c["extensions"]] \
+                and any(re.search(p, text, re.I) for p in c["patterns"]):
+            out.append(fam)
+    return out
+
+
+def guard_shell_families(reg: dict, command: str) -> list:
+    """Families whose guard.extensions name a path in a shell command that also writes. Content patterns cannot
+    apply (no content), and a pure read (cat, grep) does not count."""
+    if not SHELL_WRITE_RE.search(command):
+        return []
+    sufs = {guard_suffix(t) for t in SHELL_TOKEN_RE.findall(command)} - {""}
+    out = []
+    for fam in families(reg):
+        g = fam.get("guard")
+        if isinstance(g, dict) and not guard_problems(fam) and sufs & {e.lower() for e in g.get("extensions") or []}:
+            out.append(fam)
+    return out
+
+
+def guard_status(events: list, fam: dict):
+    """None when the gate was opened and a sub-skill read after it; else 'closed' (gate never opened) or 'unread'."""
+    opened = -1
+    for i, (_, kind, name) in enumerate(events):
+        if kind in ("skill", "loaded", "command") and name == fam["gate"]:
+            opened = i
+    if opened < 0:
+        return "closed"
+    subs = set(fam.get("skills") or [])
+    if any(kind in ("read", "agent") and name in subs for _, kind, name in events[opened + 1:]):
+        return None
+    return "unread"
+
+
+def guard_claim(session_id: str, key: str) -> bool:
+    """True when `key` was not yet recorded for this session (and records it now). Re-reads state.json right before
+    writing, because other hooks write it too, and touches only `guard_blocks`; sessions idle for 48 h are pruned."""
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    p = paths()["state"]
+    state = read_json(p, {"managed_overrides": {}})
+    blocks = state.get("guard_blocks")
+    if not isinstance(blocks, dict):
+        blocks = {}
+    mine = blocks.get(session_id)
+    if isinstance(mine, dict) and key in mine:
+        return False
+    if not isinstance(mine, dict):
+        mine = blocks[session_id] = {}
+    mine[key] = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    for sid in list(blocks):
+        ages = [entry_age_hours(at, now) for at in blocks[sid].values()] if isinstance(blocks[sid], dict) else []
+        newest = min((a for a in ages if a is not None), default=None)
+        if sid != session_id and (newest is None or newest > GUARD_STATE_HOURS):
+            del blocks[sid]
+    state["guard_blocks"] = blocks
+    write_json(p, state)
+    return True
+
+
+def guard_message(fam: dict, reason: str, path: str) -> str:
+    g = fam["gate"]
+    if reason == "closed":
+        return (f"greenroom: {path} is {fam['title']} work and the `{g}` gate was not opened in this session. "
+                f"Invoke the `{g}` skill, read the sub-skills its table picks for this task (Read, cat or Get-Content "
+                f"of their SKILL.md), then retry. The edit was NOT made.")
+    return (f"greenroom: the `{g}` gate is open but none of its sub-skills was read since. Read the SKILL.md of the "
+            f"sub-skills its table picks for this task (Read, cat or Get-Content), then retry. The edit was NOT made.")
+
+
+def pretool(payload) -> int:
+    """PreToolUse hook. Edit tools on a guarded UI file: block (exit 2) once per session, gate and reason when the gate
+    was not opened or none of its sub-skills was read after. Shell writes only warn. Never raises, never fails closed."""
+    try:
+        if not isinstance(payload, dict):
+            return 0
+        tool_name = payload.get("tool_name")
+        inp = payload.get("tool_input")
+        session_id = payload.get("session_id")
+        tpath = payload.get("transcript_path")
+        if not isinstance(inp, dict) or not isinstance(session_id, str) or not session_id \
+                or not isinstance(tpath, str) or not tpath:
+            return 0
+        if tool_name in EDIT_TOOLS:
+            path = inp.get("file_path")
+            if not isinstance(path, str) or not path:
+                return 0
+            reg = load_registry()
+            matched = guard_families(reg, path, guard_new_text(tool_name, inp))
+            shell = False
+        elif tool_name in SHELL_TOOLS:
+            command = inp.get("command")
+            if not isinstance(command, str):
+                return 0
+            reg = load_registry()
+            matched = guard_shell_families(reg, command)
+            shell = True
+        else:
+            return 0
+        if not matched:
+            return 0
+        events = scan_transcript(Path(tpath))["events"]
+        for fam in matched:
+            reason = guard_status(events, fam)
+            if reason is None:
+                continue
+            if not guard_claim(session_id, f"{fam['gate']}:{'shell' if shell else reason}"):
+                continue
+            if shell:
+                print(hook_output("PreToolUse", (
+                    f"greenroom: this shell command writes UI files and skips the gate check of `{fam['gate']}` "
+                    f"({fam['title']}); open that gate and read its sub-skills before writing UI files.")))
+                return 0
+            print(guard_message(fam, reason, path), file=sys.stderr)
+            return 2
+        return 0
+    except (Exception, SystemExit):  # SystemExit: load_registry exits without a registry; a guard must not fail closed
+        return 0
+
+
 def hook_output(event: str, text: str) -> str:
     return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}, ensure_ascii=False)
 
@@ -1182,6 +1377,8 @@ def main(argv: list) -> int:
             if notes:
                 print(hook_output("PostToolUse", "greenroom updated the skill map: " + "; ".join(notes[:15])))
         return 0
+    if cmd == "pretool":
+        return pretool(read_stdin_json())
     if cmd == "connector-off":
         want = argv[2].strip().lower() if len(argv) > 2 else ""
         p = paths()["state"]

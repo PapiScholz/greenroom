@@ -108,7 +108,7 @@ Requires Python 3.9+ and Claude Code. `$CLAUDE_CONFIG_DIR` is honored.
 - copies `greenroom.py` to `~/.claude/greenroom/`;
 - creates `registry.json` from `registry.example.json`, or from `--registry FILE`;
 - backs up `settings.json`;
-- adds three hooks: `SessionStart`, `PostToolUse` on `Bash|PowerShell`, and `UserPromptSubmit` (logs which gates each prompt matches by keyword, never the text, and prints nothing);
+- adds four hooks: `SessionStart`, `PostToolUse` on `Bash|PowerShell`, `UserPromptSubmit` (logs which gates each prompt matches by keyword, never the text, and prints nothing) and `PreToolUse` (the UI gate check below);
 - runs the first sync.
 
 `--yes` skips the confirmation.
@@ -133,6 +133,7 @@ Your skills are never touched.
 | `detect.deps`, `detect.files` | Stack signals that put the gate in "this repo uses…" |
 | `skills` | Members, filled in automatically |
 | `manual` | `true` if you wrote the gate yourself |
+| `guard` | Optional: which files are this family's work (see UI gate check) |
 
 `suggestions` makes the map recommend a skill when a git repo is missing some files. The example points at [repo-baseline](https://github.com/PapiScholz/repo-baseline): if `README.md`, `ARCHITECTURE.md` or `docs/adr` is missing, the model suggests it once. Repos that already have them get no extra line.
 
@@ -150,6 +151,18 @@ Some claude.ai connectors (Neon, Vercel, Supabase, Resend) load dozens of tool d
 - **The leak line.** The `posttool` hook records connectors turned on (`connectors_on` in `state.json`) and forgets them when turned off. If a later session starts with one still on, the map adds a `LEAK:` line telling the model to turn it off and to say so in one line. An entry from the same session only counts as a leak after 12 hours (resume and compact re-run the hook in the same session). If the entry is stale because the connector was switched off outside the tool or no longer exists, `python greenroom.py connector-off <name>` removes it (the LEAK line carries the exact command). `status` lists them too.
 
 Each item is `{"name", "gate", "route", "cli", "ids"}`; a connector is matched by name (any case) or by an id in `ids`. See [ADR-0003](docs/adr/0003-heavy-connectors-behind-gates.md).
+
+## UI gate check
+
+The map is only advice, and a model in a hurry edits a stylesheet without opening `gate-design`. A family can carry an optional `guard` that says which files are its work, and the `pretool` hook (`PreToolUse` on `Edit|Write|MultiEdit|Bash|PowerShell`) checks it before the edit happens.
+
+- **The `guard` field.** `{"extensions": [".css", ".tsx", ...]}` matches by file extension. `{"content": {"extensions": [".ts", ...], "patterns": ["gsap", "@keyframes", ...]}}` matches those files only when the text being written matches a pattern (case-insensitive regex), so a plain `.ts` edit is left alone. A file can match several families; each gate is checked on its own. The example registry guards `design` by extension and `motion` by content.
+- **What passes.** The gate was opened in this session (the `Skill` tool, the user's `/gate`) and at least one sub-skill of that family was read after the last time it was opened (`Read`, or `cat` / `Get-Content` of its `SKILL.md`, or an agent that was told to read it).
+- **Once, not always.** The first offending edit for a (session, gate, reason) is stopped with a message on stderr and nothing is written; the same reason in the same session is never stopped again, so a task cannot be locked out. The record lives in `guard_blocks` in `state.json` and sessions idle for 48 hours are pruned.
+- **Shell writes only warn.** A `Bash` or `PowerShell` command that names a guarded file and writes it (`>`, `tee`, `sed -i`, `Set-Content`, `cp`, `open(`...) gets one warning per session and gate, never a block. Pure reads (`cat`, `grep`) are ignored.
+- **It never fails closed.** A missing registry, transcript or session id, or any error, lets the edit through silently. `check` reports a `guard` that is not an object, has extensions that do not start with `.`, or has a pattern that does not compile.
+
+If you still have the old `skill-gate-read-guard.ps1` hook, `install.py` warns about it: it duplicates this check, so remove it to get the block once. See [ADR-0004](docs/adr/0004-ui-edits-need-their-gate.md).
 
 ## Limits
 

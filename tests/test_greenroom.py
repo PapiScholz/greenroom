@@ -953,5 +953,310 @@ class TestInstallBackup(Base):
         self.assertEqual(len(self.backups()), 2)
 
 
+UI_GUARD = {
+    "extensions": [".css", ".scss", ".html", ".htm", ".astro", ".tsx", ".jsx", ".vue", ".svelte"],
+}
+MOTION_GUARD = {
+    "content": {"extensions": [".ts", ".js", ".css", ".tsx"], "patterns": ["gsap", "@keyframes"]},
+}
+
+
+class TestGuardCheck(Base):
+    def problems(self, guard):
+        reg = self.registry()
+        reg["families"][0]["guard"] = guard
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        return [p for p in gr.check()[0] if "guard" in p]
+
+    def test_example_guards_are_clean(self):
+        self.assertEqual([p for p in gr.check()[0] if "guard" in p], [])
+
+    def test_valid_guard(self):
+        self.assertEqual(self.problems({**UI_GUARD, **MOTION_GUARD}), [])
+
+    def test_bad_guards(self):
+        bad = ["nope", {"extensions": "css"}, {"extensions": ["css"]}, {"extensions": [1]},
+               {"content": {"extensions": [".ts"], "patterns": ["(unclosed"]}},
+               {"content": {"extensions": [".ts"]}}, {"content": {"patterns": ["x"]}},
+               {"content": {"extensions": ".ts", "patterns": ["x"]}}, {"content": "x"}]
+        for g in bad:
+            self.assertTrue(self.problems(g), g)
+
+
+class TestGuardMatch(unittest.TestCase):
+    REG = {"families": [{"id": "design", "gate": "gate-design", "title": "UI", "skills": [], "guard": UI_GUARD},
+                        {"id": "motion", "gate": "gate-motion", "title": "Motion", "skills": [], "guard": MOTION_GUARD},
+                        {"id": "x", "gate": "gate-x", "title": "X", "skills": []}], "pending": []}
+
+    def ids(self, path, text=""):
+        return [f["id"] for f in gr.guard_families(self.REG, path, text)]
+
+    def test_extension(self):
+        self.assertEqual(self.ids("a/B.CSS"), ["design"])
+        self.assertEqual(self.ids("a/x.py"), [])
+
+    def test_content(self):
+        self.assertEqual(self.ids("a.ts", "import gsap from 'gsap'"), ["motion"])
+        self.assertEqual(self.ids("a.ts", "const a = 1"), [])
+        self.assertEqual(self.ids("a.css", "@keyframes x {}"), ["design", "motion"])
+        self.assertEqual(self.ids("a.py", "gsap"), [])
+
+    def test_example_motion_patterns_skip_prose(self):
+        reg = json.loads((ROOT / "registry.example.json").read_text(encoding="utf-8"))
+        motion = next(f for f in reg["families"] if f["id"] == "motion")
+        hit = lambda t: [f["id"] for f in gr.guard_families({"families": [motion], "pending": []}, "a.ts", t)]
+        self.assertEqual(hit("import * as THREE from 'three'"), ["motion"])
+        self.assertEqual(hit("// the three cards"), [])
+
+    def test_new_text_of_each_tool(self):
+        self.assertEqual(gr.guard_new_text("Write", {"content": "A"}), "A")
+        self.assertEqual(gr.guard_new_text("Edit", {"new_string": "B", "old_string": "gsap"}), "B")
+        self.assertEqual(gr.guard_new_text("MultiEdit", {"edits": [{"new_string": "C"}, {"new_string": "D"}]}), "C\nD")
+        self.assertEqual(gr.guard_new_text("Write", {"content": 5}), "")
+
+
+class TestPretool(Base):
+    def setUp(self):
+        super().setUp()
+        reg = self.registry()
+        for f in reg["families"]:
+            if f["id"] == "design":
+                f["skills"] = ["ui-polish", "gate-design"]
+            if f["id"] == "motion":
+                f["skills"] = ["gsap-scroll", "gate-motion"]
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        self.sk = str(self.tmp / "skills")
+        self.tp = self.tmp / "t.jsonl"
+
+    def transcript(self, *records):
+        jl(self.tp, *records)
+
+    def gate(self, n, name):
+        return tool(f"2026-11-30T10:00:{n:02d}.000Z", "Skill", {"skill": name})
+
+    def read(self, n, folder):
+        return tool(f"2026-11-30T10:00:{n:02d}.000Z", "Read", {"file_path": f"{self.sk}/{folder}/SKILL.md"})
+
+    def pre(self, tool_name, inp, session="s1", transcript=True):
+        from contextlib import redirect_stderr
+        payload = {"tool_name": tool_name, "tool_input": inp, "session_id": session, "cwd": str(self.tmp)}
+        if transcript:
+            payload["transcript_path"] = str(self.tp)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code, out = self.cli(["pretool"], payload)
+        return code, out, err.getvalue()
+
+    def write_css(self, session="s1", name="a.css", content="a{}"):
+        return self.pre("Write", {"file_path": str(self.tmp / name), "content": content}, session)
+
+    def test_closed_blocks_once(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        code, out, err = self.write_css()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("a.css", err)
+        self.assertIn("`gate-design` gate was not opened", err)
+        self.assertIn("UI and web design", err)
+        self.assertIn("The edit was NOT made.", err)
+        self.assertNotIn("retry passes", err)
+        self.assertEqual(self.write_css(), (0, "", ""))
+        self.assertEqual(self.write_css(name="b.css"), (0, "", ""))  # once per session and gate, not per file
+
+    def test_other_session_blocks_again(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        self.assertEqual(self.write_css("s1")[0], 2)
+        self.assertEqual(self.write_css("s2")[0], 2)
+
+    def test_opened_without_read_is_unread(self):
+        self.transcript(self.gate(1, "gate-design"))
+        code, _, err = self.write_css()
+        self.assertEqual(code, 2)
+        self.assertIn("is open but none of its sub-skills was read", err)
+        self.assertEqual(self.write_css()[0], 0)
+
+    def test_closed_then_unread_are_separate_keys(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        self.assertIn("not opened", self.write_css()[2])
+        self.transcript(self.gate(1, "gate-design"))
+        self.assertIn("none of its sub-skills", self.write_css()[2])
+        self.assertEqual(self.write_css()[0], 0)
+
+    def test_opened_and_read_passes(self):
+        self.transcript(self.gate(1, "gate-design"), self.read(2, "ui-polish"))
+        self.assertEqual(self.write_css(), (0, "", ""))
+        keys = gr.read_json(gr.paths()["state"], {}).get("guard_blocks", {})
+        self.assertEqual(keys, {})  # a pass records nothing
+
+    def test_slash_command_opens_the_gate(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "<command-name>/gate-design</command-name>"),
+                        self.read(2, "ui-polish"))
+        self.assertEqual(self.write_css(), (0, "", ""))
+
+    def test_shell_read_counts(self):
+        for tool_name, cmd in (("Bash", f"cat {self.sk}/ui-polish/SKILL.md"),
+                               ("PowerShell", f"Get-Content {self.sk}/ui-polish/SKILL.md")):
+            self.transcript(self.gate(1, "gate-design"), tool("2026-11-30T10:00:02.000Z", tool_name, {"command": cmd}))
+            self.assertEqual(self.write_css(), (0, "", ""), cmd)
+
+    def test_read_of_another_family_does_not_count(self):
+        self.transcript(self.gate(1, "gate-design"), self.read(2, "gsap-scroll"))
+        self.assertEqual(self.write_css()[0], 2)
+
+    def test_read_before_the_last_gate_invocation_does_not_count(self):
+        self.transcript(self.gate(1, "gate-design"), self.read(2, "ui-polish"), self.gate(3, "gate-design"))
+        self.assertEqual(self.write_css()[0], 2)
+
+    def test_delegated_read_counts(self):
+        self.transcript(self.gate(1, "gate-design"),
+                        tool("2026-11-30T10:00:02.000Z", "Agent", {"prompt": f"read {self.sk}/ui-polish/SKILL.md"}))
+        self.assertEqual(self.write_css(), (0, "", ""))
+
+    def test_two_families_each_get_their_own_block(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        css = "@keyframes spin {}"
+        first = self.write_css(content=css)
+        second = self.write_css(content=css)
+        self.assertEqual((first[0], second[0]), (2, 2))
+        for gate in ("gate-design", "gate-motion"):  # registry order decides which one comes first
+            self.assertEqual(sum(f"`{gate}` gate was not opened" in e for e in (first[2], second[2])), 1, gate)
+        self.assertEqual(self.write_css(content=css)[0], 0)
+
+    def test_content_match_on_ts(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        plain = self.pre("Edit", {"file_path": str(self.tmp / "a.ts"), "old_string": "gsap", "new_string": "const a = 1"})
+        self.assertEqual(plain, (0, "", ""))
+        code, _, err = self.pre("Edit", {"file_path": str(self.tmp / "a.ts"), "old_string": "x", "new_string": "gsap.to(a)"})
+        self.assertEqual(code, 2)
+        self.assertIn("gate-motion", err)
+
+    def test_multiedit(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        code, _, _ = self.pre("MultiEdit", {"file_path": str(self.tmp / "a.js"),
+                                            "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "gsap.to()"}]})
+        self.assertEqual(code, 2)
+
+    def test_unguarded_file_never_scans_the_transcript(self):
+        from unittest import mock
+        with mock.patch.object(gr, "scan_transcript", side_effect=AssertionError("scanned")):
+            self.assertEqual(self.pre("Write", {"file_path": str(self.tmp / "a.py"), "content": "x"}), (0, "", ""))
+            self.assertEqual(self.pre("Write", {"file_path": str(self.tmp / "a.ts"), "content": "x"}), (0, "", ""))
+            self.assertEqual(self.pre("Read", {"file_path": str(self.tmp / "a.css")}), (0, "", ""))
+
+    def test_never_fails_closed(self):
+        self.assertEqual(self.cli(["pretool"], "not json"), (0, ""))
+        self.assertEqual(self.cli(["pretool"], {"tool_name": "Write", "tool_input": "x"}), (0, ""))
+        self.assertEqual(self.cli(["pretool"], {"tool_name": "Write", "tool_input": {"file_path": 5}}), (0, ""))
+        self.assertEqual(self.pre("Write", {"file_path": "a.css", "content": ""}, transcript=False), (0, "", ""))
+        self.tp = self.tmp / "missing.jsonl"
+        self.assertEqual(self.write_css(), (0, "", ""))
+
+    def test_no_registry(self):
+        (self.tmp / "greenroom" / "registry.json").unlink()
+        self.assertEqual(self.write_css(), (0, "", ""))
+
+    def test_no_session_id_does_not_block(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        self.assertEqual(self.pre("Write", {"file_path": "a.css", "content": ""}, session=None), (0, "", ""))
+
+    def test_shell_write_warns_once(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        code, out, err = self.pre("Bash", {"command": "echo x > a.css"})
+        self.assertEqual((code, err), (0, ""))
+        ctx = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "PreToolUse")
+        self.assertIn("gate-design", ctx["additionalContext"])
+        self.assertIn("skips the gate check", ctx["additionalContext"])
+        self.assertEqual(self.pre("Bash", {"command": "echo y >> b.css"}), (0, "", ""))
+
+    def test_shell_pure_reads_do_not_warn(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        for cmd in ("cat a.css", "grep foo a.tsx", "ls src", "grep x a.css 2>/dev/null",
+                    "cat a.css 2>&1 | head", "Get-Content a.css 2>$null"):
+            self.assertEqual(self.pre("Bash", {"command": cmd}), (0, "", ""), cmd)
+
+    def test_shell_write_indicators(self):
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        for i, cmd in enumerate(("sed -i s/a/b/ a.css", "Set-Content a.css x", "cp b.css a.css", "tee a.html",
+                                 "python -c \"open('a.css','w')\"")):
+            code, out, _ = self.pre("PowerShell", {"command": cmd}, session=f"s{i}")
+            self.assertEqual(code, 0, cmd)
+            self.assertIn("gate-design", out, cmd)
+
+    def test_shell_ok_when_gate_opened_and_read(self):
+        self.transcript(self.gate(1, "gate-design"), self.read(2, "ui-polish"))
+        self.assertEqual(self.pre("Bash", {"command": "echo x > a.css"}), (0, "", ""))
+
+    def test_state_only_touches_guard_blocks_and_prunes(self):
+        from datetime import datetime, timedelta, timezone
+        old = (datetime.now(timezone.utc) - timedelta(hours=60)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        gr.write_json(gr.paths()["state"], {"managed_overrides": {"x": None}, "connectors_on": {"Vercel": {}},
+                                            "guard_blocks": {"old": {"gate-design:closed": old}}})
+        self.transcript(user("2026-11-30T09:00:00.000Z", "hi"))
+        self.assertEqual(self.write_css()[0], 2)
+        st = gr.read_json(gr.paths()["state"], {})
+        self.assertEqual(st["managed_overrides"], {"x": None})
+        self.assertIn("Vercel", st["connectors_on"])
+        self.assertEqual(list(st["guard_blocks"]), ["s1"])
+        self.assertIn("gate-design:closed", st["guard_blocks"]["s1"])
+
+
+class TestLegacyGuard(Base):
+    def test_no_warning_when_clean(self):
+        self.assertEqual(install.legacy_guard_warnings({}, self.tmp), [])
+
+    def test_script_on_disk(self):
+        (self.tmp / "hooks").mkdir()
+        (self.tmp / "hooks" / "skill-gate-read-guard.ps1").write_text("x", encoding="utf-8")
+        w = install.legacy_guard_warnings({}, self.tmp)
+        self.assertEqual(len(w), 1)
+        self.assertIn("skill-gate-read-guard", w[0])
+
+    def test_mentioned_in_settings(self):
+        s = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "pwsh write-guards.ps1 skill-gate-read-guard"}]}]}}
+        self.assertEqual(len(install.legacy_guard_warnings(s, self.tmp)), 1)
+
+    def test_both_gives_one_warning(self):
+        (self.tmp / "hooks").mkdir()
+        (self.tmp / "hooks" / "skill-gate-read-guard.ps1").write_text("x", encoding="utf-8")
+        s = {"hooks": {"PreToolUse": [{"hooks": [{"command": "skill-gate-read-guard"}]}]}}
+        self.assertEqual(len(install.legacy_guard_warnings(s, self.tmp)), 1)
+
+    def test_install_prints_it_and_never_touches_the_script(self):
+        (self.tmp / "hooks").mkdir()
+        f = self.tmp / "hooks" / "skill-gate-read-guard.ps1"
+        f.write_text("x", encoding="utf-8")
+        import argparse
+        with redirect_stdout(io.StringIO()) as out:
+            install.install(argparse.Namespace(registry=None, dry_run=False, yes=True))
+        self.assertIn("skill-gate-read-guard", out.getvalue())
+        self.assertEqual(f.read_text(encoding="utf-8"), "x")
+
+
+class TestPretoolInstall(Base):
+    def groups(self, settings):
+        return [g for g in settings["hooks"]["PreToolUse"] if any("greenroom.py" in h["command"] for h in g["hooks"])]
+
+    def test_adds_once_and_removes(self):
+        foreign = {"matcher": "Edit", "hooks": [{"type": "command", "command": "other"}]}
+        settings = {"hooks": {"PreToolUse": [foreign]}}
+        install.add_hooks(settings)
+        install.add_hooks(settings)
+        g = self.groups(settings)
+        self.assertEqual(len(g), 1)
+        self.assertEqual(g[0]["matcher"], "Edit|Write|MultiEdit|Bash|PowerShell")
+        self.assertEqual(g[0]["hooks"], [{"type": "command", "command": install.hook_cmd("pretool"), "timeout": 30}])
+        install.remove_hooks(settings)
+        self.assertNotIn("greenroom.py", json.dumps(settings))
+        self.assertEqual(settings["hooks"]["PreToolUse"], [foreign])
+
+    def test_reinstall_refreshes_a_stale_python(self):
+        script = install.gr.paths()["data"] / "greenroom.py"
+        stale = f'"C:/gone/python.exe" -X utf8 "{script}" pretool'
+        settings = {"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": stale}]}]}}
+        install.add_hooks(settings)
+        self.assertEqual(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"], install.hook_cmd("pretool"))
+        self.assertEqual(len(settings["hooks"]["PreToolUse"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

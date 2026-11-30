@@ -108,7 +108,7 @@ Requiere Python 3.9+ y Claude Code. Respeta `$CLAUDE_CONFIG_DIR`.
 - copia `greenroom.py` a `~/.claude/greenroom/`;
 - crea `registry.json` desde `registry.example.json`, o desde `--registry ARCHIVO`;
 - hace backup de `settings.json`;
-- agrega tres hooks: `SessionStart`, `PostToolUse` sobre `Bash|PowerShell`, y `UserPromptSubmit` (registra qué puertas coinciden por palabra clave con cada mensaje, nunca el texto, y no imprime nada);
+- agrega cuatro hooks: `SessionStart`, `PostToolUse` sobre `Bash|PowerShell`, `UserPromptSubmit` (registra qué puertas coinciden por palabra clave con cada mensaje, nunca el texto, y no imprime nada) y `PreToolUse` (el freno de UI de abajo);
 - corre la primera pasada.
 
 `--yes` saltea la confirmación.
@@ -133,6 +133,7 @@ No toca tus skills.
 | `detect.deps`, `detect.files` | Señales de stack que ponen la puerta en "este repo usa…" |
 | `skills` | Las de la familia; se llena solo |
 | `manual` | `true` si la puerta la escribiste vos |
+| `guard` | Opcional: qué archivos son trabajo de esta familia (ver Freno de UI) |
 
 `suggestions` hace que el mapa recomiende una skill cuando a un repo git le faltan ciertos archivos. El ejemplo apunta a [repo-baseline](https://github.com/PapiScholz/repo-baseline): si falta `README.md`, `ARCHITECTURE.md` o `docs/adr`, el modelo la sugiere una vez. En los repos que ya los tienen no suma ninguna línea.
 
@@ -150,6 +151,18 @@ Algunos conectores de claude.ai (Neon, Vercel, Supabase, Resend) cargan decenas 
 - **La línea de fuga.** El hook `posttool` anota los conectores que se prenden (`connectors_on` en `state.json`) y los borra cuando se apagan. Si una sesión posterior arranca con alguno todavía prendido, el mapa suma una línea `LEAK:` que le pide al modelo apagarlo y avisar en una línea. Una entrada de la misma sesión recién cuenta como fuga a las 12 horas (resume y compact vuelven a correr el hook en la misma sesión). Si la entrada quedó vieja porque el conector se apagó por fuera o ya no existe, `python greenroom.py connector-off <nombre>` la borra (la línea LEAK trae el comando exacto). `status` también los lista.
 
 Cada ítem es `{"name", "gate", "route", "cli", "ids"}`; el conector se identifica por nombre (en cualquier caja) o por un id de `ids`. Ver [ADR-0003](docs/adr/0003-heavy-connectors-behind-gates.md).
+
+## Freno de UI
+
+El mapa es sólo un consejo, y un modelo apurado edita una hoja de estilos sin abrir `gate-design`. Una familia puede tener un campo opcional `guard` que dice qué archivos son su trabajo, y el hook `pretool` (`PreToolUse` sobre `Edit|Write|MultiEdit|Bash|PowerShell`) lo revisa antes de que la edición ocurra.
+
+- **El campo `guard`.** `{"extensions": [".css", ".tsx", ...]}` coincide por extensión. `{"content": {"extensions": [".ts", ...], "patterns": ["gsap", "@keyframes", ...]}}` coincide con esos archivos sólo cuando el texto que se escribe cumple un patrón (regex, sin distinguir mayúsculas), así que una edición de un `.ts` común no se toca. Un archivo puede coincidir con varias familias; cada puerta se revisa por separado. El registro de ejemplo protege `design` por extensión y `motion` por contenido.
+- **Qué pasa.** La puerta se abrió en esta sesión (la herramienta `Skill`, o el `/puerta` del usuario) y se leyó al menos una sub-skill de esa familia después de la última vez que se abrió (`Read`, o `cat` / `Get-Content` de su `SKILL.md`, o un agente al que se le pidió leerla).
+- **Una vez, no siempre.** La primera edición que no cumple, por (sesión, puerta, motivo), se frena con un mensaje por stderr y no se escribe nada; el mismo motivo en la misma sesión no se frena de nuevo, así que una tarea no puede quedar trabada. El registro vive en `guard_blocks` dentro de `state.json` y las sesiones inactivas hace 48 horas se limpian.
+- **Las escrituras por shell sólo avisan.** Un comando de `Bash` o `PowerShell` que nombra un archivo protegido y lo escribe (`>`, `tee`, `sed -i`, `Set-Content`, `cp`, `open(`...) recibe un aviso por sesión y puerta, nunca un bloqueo. Las lecturas puras (`cat`, `grep`) se ignoran.
+- **Nunca falla cerrado.** Si falta el registro, la transcripción o el id de sesión, o hay cualquier error, la edición pasa en silencio. `check` reporta un `guard` que no es un objeto, con extensiones que no empiezan con `.`, o con un patrón que no compila.
+
+Si todavía tenés el hook viejo `skill-gate-read-guard.ps1`, `install.py` avisa: duplica esta revisión, así que sacalo para que el bloqueo salga una sola vez. Ver [ADR-0004](docs/adr/0004-ui-edits-need-their-gate.md).
 
 ## Límites
 

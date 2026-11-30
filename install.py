@@ -34,7 +34,9 @@ def python_exe(env: dict | None = None, windows: bool = os.name == "nt") -> str:
     return str(alias) if windows and alias and alias.is_file() else sys.executable
 
 
-HOOK_SUBS = ("session", "posttool", "prompt")
+HOOK_SUBS = ("session", "posttool", "prompt", "pretool")
+PRETOOL_MATCHER = "Edit|Write|MultiEdit|Bash|PowerShell"
+LEGACY_GUARD = "skill-gate-read-guard"
 # Bash|PowerShell: skill/plugin installs. The connector tool: tracks claude.ai connectors left on.
 POSTTOOL_MATCHER = "Bash|PowerShell|mcp__ccd_connectors__set_session_connector_enabled"
 
@@ -79,6 +81,10 @@ def add_hooks(settings: dict) -> None:
     up = hooks.setdefault("UserPromptSubmit", [])
     if not has_hook(up, "greenroom.py"):
         up.append({"hooks": [{"type": "command", "command": hook_cmd("prompt"), "timeout": 5}]})
+    # Stops UI edits made without the matching gate open (registry `guard`); blocks once per session, gate and reason.
+    pre = hooks.setdefault("PreToolUse", [])
+    if not has_hook(pre, "greenroom.py"):
+        pre.append({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 30}]})
     # A reinstall also refreshes the hooks already there: one written with a Python that no longer exists fails on
     # every call, and only a rewrite fixes it. Only the exact shape this installer writes is touched: a wrapper or a
     # hand-edited command that merely mentions greenroom.py is the user's.
@@ -86,7 +92,7 @@ def add_hooks(settings: dict) -> None:
     for g in pt:  # installs already in the field have the old matcher: update it in place, never add a second group
         if g.get("matcher") == "Bash|PowerShell" and has_hook([g], "greenroom.py"):
             g["matcher"] = POSTTOOL_MATCHER
-    for groups in (ss, pt, up):
+    for groups in (ss, pt, up, pre):
         for g in groups:
             for h in g.get("hooks", []):
                 parts = h.get("command", "").rsplit(" ", 2)
@@ -95,7 +101,7 @@ def add_hooks(settings: dict) -> None:
 
 
 def remove_hooks(settings: dict) -> None:
-    for event in ("SessionStart", "PostToolUse", "UserPromptSubmit"):
+    for event in ("SessionStart", "PostToolUse", "UserPromptSubmit", "PreToolUse"):
         groups = settings.get("hooks", {}).get(event, [])
         kept = []
         for g in groups:
@@ -104,6 +110,16 @@ def remove_hooks(settings: dict) -> None:
                 kept.append(g)
         if event in settings.get("hooks", {}):
             settings["hooks"][event] = kept
+
+
+def legacy_guard_warnings(settings: dict, claude_dir: Path) -> list:
+    """A warning when the old skill-gate-read-guard is still around (its script on disk, or a hook command naming it):
+    it duplicates greenroom's UI gate check, so the model would be blocked twice. Only reports, never edits."""
+    found = (Path(claude_dir) / "hooks" / f"{LEGACY_GUARD}.ps1").is_file() or LEGACY_GUARD in json.dumps(settings.get("hooks", {}))
+    if not found:
+        return []
+    return [f"{LEGACY_GUARD} is still installed: it duplicates greenroom's UI gate check. Remove it from settings.json "
+            f"or write-guards.ps1 and delete {LEGACY_GUARD}.ps1 so the block comes out once."]
 
 
 def dry_run(reg: dict) -> None:
@@ -175,6 +191,8 @@ def install(args) -> int:
     print(f"{len(notes)} changes; check: {'OK' if not (problems or orphans) else 'FAIL'}")
     for x in problems + [f"orphan: {o}" for o in orphans]:
         print("  ", x)
+    for w in legacy_guard_warnings(settings, gr.claude_dir()):
+        print(f"WARNING: {w}")
     print("Open a new Claude Code session to see the map.")
     return 0
 

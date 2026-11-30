@@ -11,6 +11,12 @@
       "summary": "web animation, scroll storytelling, transitions, GSAP, Motion/Framer, three.js/R3F/WebGL/shaders, Lottie, Rive, Spline, embedded video, Remotion and programmatic video",
       "keywords": ["animat", "motion", "gsap", "scroll", "transition", "framer", "three", "r3f", "webgl", "shader", "lottie", "rive", "spline", "remotion", "video", "keyframe", "spring", "easing", "3d"],
       "detect": {"deps": ["framer-motion", "motion", "gsap", "@gsap/react", "three", "@react-three/fiber", "lenis", "lottie-web", "@lottiefiles/dotlottie-react", "@rive-app/react-canvas", "remotion"], "files": []},
+      "guard": {
+        "content": {
+          "extensions": [".ts", ".js", ".mjs", ".tsx", ".jsx", ".astro", ".vue", ".svelte", ".css", ".scss", ".html"],
+          "patterns": ["gsap", "ScrollTrigger", "requestAnimationFrame", "\\.play\\(", "@keyframes", "\\banimate\\(", "lenis", "framer-motion", "from ['\"]motion", "from ['\"]three"]
+        }
+      },
       "skills": []
     },
     {
@@ -20,6 +26,7 @@
       "summary": "visual direction, taste, layout, typography, color, design systems, tokens, components, redesign, polish, accessibility, responsive",
       "keywords": ["design", "ui", "ux", "visual", "typograph", "color", "layout", "taste", "brand", "tailwind", "component", "accessib", "wcag", "a11y", "responsive", "figma", "mockup", "style"],
       "detect": {"deps": ["tailwindcss", "@radix-ui/react-slot", "shadcn"], "files": ["DESIGN.md", "STYLEGUIDE.md", "components.json"]},
+      "guard": {"extensions": [".css", ".scss", ".html", ".htm", ".astro", ".tsx", ".jsx", ".vue", ".svelte"]},
       "skills": []
     },
     {
