@@ -102,6 +102,12 @@
       "skill": "repo-baseline"
     }
   ],
+  "connectors": [
+    {"name": "Neon", "gate": "gate-data", "route": "cli", "cli": "npx neonctl", "ids": []},
+    {"name": "Supabase", "gate": "gate-data", "route": "cli", "cli": "npx supabase", "ids": []},
+    {"name": "Vercel", "gate": "gate-infra", "route": "toggle", "ids": []},
+    {"name": "Resend", "gate": "gate-infra", "route": "toggle", "ids": []}
+  ],
   "keep_visible": [],
   "pending": []
 }

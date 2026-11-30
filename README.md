@@ -140,6 +140,17 @@ Your skills are never touched.
 
 `notes` holds extra lines for the session map, for example "Cloudflare tools come from the claude.ai connector, not the plugin" or "load the orchestration skill before spawning subagents".
 
+## Heavy connectors
+
+Some claude.ai connectors (Neon, Vercel, Supabase, Resend) load dozens of tool definitions into every session of the Claude desktop app, whether or not the task needs them. The registry's `connectors` list names them, and the session map gets one line built from it.
+
+- **Why a toggle.** The desktop app's per-account connector switch is the only one that works: `disabledMcpServers` in `~/.claude.json` is ignored by the desktop app for claude.ai connectors (only the CLI honors it), so greenroom does not write that file. The model flips the switch with `set_session_connector_enabled`, and the switch is also the default for new sessions.
+- **Route `cli`.** Never turn the connector on; use its CLI from its gate (`npx neonctl`, `npx supabase`).
+- **Route `toggle`.** Turn it on when a task needs it and off before the task ends.
+- **The leak line.** The `posttool` hook records connectors turned on (`connectors_on` in `state.json`) and forgets them when turned off. If a later session starts with one still on, the map adds a `LEAK:` line telling the model to turn it off and to say so in one line. `status` lists them too.
+
+Each item is `{"name", "gate", "route", "cli", "ids"}`; a connector is matched by name (any case) or by an id in `ids`. See [ADR-0003](docs/adr/0003-heavy-connectors-behind-gates.md).
+
 ## Limits
 
 - **Plugin skills** are not affected by `skillOverrides` ([docs](https://code.claude.com/docs/en/skills)). Manage them with `/plugin`, per project if needed (`enabledPlugins` in `<repo>/.claude/settings.json`). A gate can still read a disabled plugin's `SKILL.md` from the plugin cache.

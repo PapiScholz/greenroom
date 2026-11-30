@@ -140,6 +140,17 @@ No toca tus skills.
 
 `notes` guarda líneas extra para el mapa, por ejemplo "las herramientas de Cloudflare llegan por el conector de claude.ai, no por el plugin" o "antes de lanzar subagentes, cargá la skill de orquestación".
 
+## Conectores pesados
+
+Algunos conectores de claude.ai (Neon, Vercel, Supabase, Resend) cargan decenas de herramientas en cada sesión de la app de escritorio de Claude, las necesite o no la tarea. La lista `connectors` del registro los nombra, y el mapa de sesión suma una línea generada a partir de ella.
+
+- **Por qué un interruptor.** El único que funciona es el de cada cuenta en la app: `disabledMcpServers` en `~/.claude.json` la app de escritorio lo ignora para los conectores de claude.ai (sólo lo respeta la CLI), así que greenroom no escribe ese archivo. El modelo lo cambia con `set_session_connector_enabled`, y ese interruptor es también el valor por defecto de las sesiones nuevas.
+- **Ruta `cli`.** Nunca prender el conector; usar su CLI desde su puerta (`npx neonctl`, `npx supabase`).
+- **Ruta `toggle`.** Prenderlo cuando la tarea lo necesita y apagarlo antes de que termine.
+- **La línea de fuga.** El hook `posttool` anota los conectores que se prenden (`connectors_on` en `state.json`) y los borra cuando se apagan. Si una sesión posterior arranca con alguno todavía prendido, el mapa suma una línea `LEAK:` que le pide al modelo apagarlo y avisar en una línea. `status` también los lista.
+
+Cada ítem es `{"name", "gate", "route", "cli", "ids"}`; el conector se identifica por nombre (en cualquier caja) o por un id de `ids`. Ver [ADR-0003](docs/adr/0003-heavy-connectors-behind-gates.md).
+
 ## Límites
 
 - **Las skills de plugins** no se ocultan con `skillOverrides`: se manejan con `/plugin`, y por proyecto si hace falta (`enabledPlugins` en `<repo>/.claude/settings.json`). Una puerta igual puede leer el `SKILL.md` de un plugin deshabilitado desde la caché.

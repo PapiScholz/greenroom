@@ -35,6 +35,8 @@ def python_exe(env: dict | None = None, windows: bool = os.name == "nt") -> str:
 
 
 HOOK_SUBS = ("session", "posttool", "prompt")
+# Bash|PowerShell: skill/plugin installs. The connector tool: tracks claude.ai connectors left on.
+POSTTOOL_MATCHER = "Bash|PowerShell|mcp__ccd_connectors__set_session_connector_enabled"
 
 
 def hook_cmd(sub: str) -> str:
@@ -72,7 +74,7 @@ def add_hooks(settings: dict) -> None:
         ss.append({"hooks": [{"type": "command", "command": hook_cmd("session"), "timeout": 15}]})
     pt = hooks.setdefault("PostToolUse", [])
     if not has_hook(pt, "greenroom.py"):
-        pt.append({"matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": hook_cmd("posttool"), "timeout": 30}]})
+        pt.append({"matcher": POSTTOOL_MATCHER, "hooks": [{"type": "command", "command": hook_cmd("posttool"), "timeout": 30}]})
     # Logs which gates each prompt matches (never the text) so `usage` can find possible improvisations. Prints nothing.
     up = hooks.setdefault("UserPromptSubmit", [])
     if not has_hook(up, "greenroom.py"):
@@ -81,6 +83,9 @@ def add_hooks(settings: dict) -> None:
     # every call, and only a rewrite fixes it. Only the exact shape this installer writes is touched: a wrapper or a
     # hand-edited command that merely mentions greenroom.py is the user's.
     script = f'"{gr.paths()["data"] / "greenroom.py"}"'
+    for g in pt:  # installs already in the field have the old matcher: update it in place, never add a second group
+        if g.get("matcher") == "Bash|PowerShell" and has_hook([g], "greenroom.py"):
+            g["matcher"] = POSTTOOL_MATCHER
     for groups in (ss, pt, up):
         for g in groups:
             for h in g.get("hooks", []):
@@ -135,6 +140,14 @@ def install(args) -> int:
     if not p["registry"].is_file():
         shutil.copy2(src_reg, p["registry"])
         print(f"registry created from {src_reg}")
+    else:
+        # Older registries have no connectors: add only that key, only when absent.
+        mine = gr.read_json(p["registry"], None)
+        example = gr.read_json(src_reg, {})
+        if isinstance(mine, dict) and "connectors" not in mine and "connectors" in example:
+            mine["connectors"] = example["connectors"]
+            gr.write_json(p["registry"], mine)
+            print("registry: added the `connectors` key from the example (heavy claude.ai connectors)")
     shutil.copy2(HERE / "greenroom.py", p["data"] / "greenroom.py")
     before = settings_snapshot()
     settings = gr.read_json(p["settings"], {})

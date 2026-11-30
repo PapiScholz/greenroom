@@ -329,6 +329,175 @@ class TestHooks(Base):
             self.assertFalse(gr.INSTALL_RE.search(cmd), cmd)
 
 
+CONNECTORS = [
+    {"name": "Neon", "gate": "datos-db", "route": "cli", "cli": "npx neonctl", "ids": ["neon-id-1"]},
+    {"name": "Supabase", "gate": "datos-db", "route": "cli", "cli": "npx supabase", "ids": []},
+    {"name": "Vercel", "gate": "infra-cloud", "route": "toggle", "ids": []},
+    {"name": "Resend", "gate": "infra-cloud", "route": "toggle", "ids": []},
+]
+TOGGLE_TOOL = "mcp__ccd_connectors__set_session_connector_enabled"
+
+
+def toggle(connector, enabled, session="s1", cwd="C:/repos/owl"):
+    return {"tool_name": TOGGLE_TOOL, "session_id": session, "cwd": cwd,
+            "tool_input": {"connector": connector, "enabled": enabled}}
+
+
+class TestConnectorsText(unittest.TestCase):
+    def test_both_routes(self):
+        t = gr.connectors_text({"connectors": CONNECTORS})
+        self.assertIn("Heavy claude.ai connectors stay OFF", t)
+        self.assertIn("Neon, Supabase -> never turn them on", t)
+        self.assertIn("`npx neonctl` via `datos-db`", t)
+        self.assertIn("`npx supabase` via `datos-db`", t)
+        self.assertIn("Vercel, Resend -> if a task needs one", t)
+        self.assertIn("set_session_connector_enabled", t)
+        self.assertEqual(len(t.splitlines()), 1)
+
+    def test_only_cli_route(self):
+        t = gr.connectors_text({"connectors": CONNECTORS[:2]})
+        self.assertIn("never turn them on", t)
+        self.assertNotIn("turn it off before the task ends", t)
+
+    def test_only_toggle_route(self):
+        t = gr.connectors_text({"connectors": CONNECTORS[2:]})
+        self.assertNotIn("never turn them on", t)
+        self.assertIn("turn it off before the task ends", t)
+
+    def test_empty_gives_no_line(self):
+        self.assertEqual(gr.connectors_text({"connectors": []}), "")
+        self.assertEqual(gr.connectors_text({}), "")
+
+
+class TestRecordConnector(Base):
+    def setUp(self):
+        super().setUp()
+        reg = self.registry()
+        reg["connectors"] = CONNECTORS
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+
+    def on(self):
+        return gr.read_json(gr.paths()["state"], {}).get("connectors_on", {})
+
+    def test_on_by_name_case_insensitive(self):
+        gr.record_connector(toggle("vercel", True))
+        entry = self.on()["Vercel"]
+        self.assertEqual((entry["session"], entry["cwd"]), ("s1", "C:/repos/owl"))
+        self.assertTrue(entry["at"].endswith("Z"))
+
+    def test_on_by_id(self):
+        gr.record_connector(toggle("neon-id-1", True))
+        self.assertIn("Neon", self.on())
+
+    def test_off_pops(self):
+        gr.record_connector(toggle("Vercel", True))
+        gr.record_connector(toggle("VERCEL", False))
+        self.assertEqual(self.on(), {})
+
+    def test_unknown_name_kept_raw(self):
+        gr.record_connector(toggle("Linear", True))
+        self.assertIn("Linear", self.on())
+
+    def test_other_state_keys_untouched(self):
+        gr.write_json(gr.paths()["state"], {"managed_overrides": {"x": None}, "installed_at": "t"})
+        gr.record_connector(toggle("Vercel", True))
+        state = gr.read_json(gr.paths()["state"], {})
+        self.assertEqual(state["managed_overrides"], {"x": None})
+        self.assertEqual(state["installed_at"], "t")
+        self.assertIn("Vercel", state["connectors_on"])
+
+    def test_malformed_payload_does_not_raise(self):
+        for payload in ({}, {"tool_input": None}, {"tool_input": {"connector": 5, "enabled": True}},
+                        {"tool_input": "x"}, toggle(None, True), None):
+            gr.record_connector(payload)
+        self.assertEqual(self.on(), {})
+
+    def test_posttool_prints_nothing_and_updates_state(self):
+        _, out = self.cli(["posttool"], toggle("Resend", True))
+        self.assertEqual(out, "")
+        self.assertIn("Resend", self.on())
+        _, out = self.cli(["posttool"], toggle("Resend", False))
+        self.assertEqual(out, "")
+        self.assertEqual(self.on(), {})
+
+    def test_leak_line_for_other_session_only(self):
+        gr.record_connector(toggle("Vercel", True, session="old"))
+        mine = gr.session_text(self.tmp, [], "new")
+        self.assertIn("LEAK: Vercel was turned on by an earlier session", mine)
+        self.assertIn("repo owl", mine)
+        self.assertNotIn("LEAK:", gr.session_text(self.tmp, [], "old"))
+
+    def test_no_leak_line_when_empty(self):
+        self.assertNotIn("LEAK:", gr.session_text(self.tmp, [], "new"))
+
+    def test_session_hook_passes_session_id(self):
+        gr.record_connector(toggle("Vercel", True, session="old"))
+        _, out = self.cli(["session"], {"cwd": str(self.tmp), "session_id": "new"})
+        self.assertIn("LEAK: Vercel", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
+    def test_status_lists_connectors_on(self):
+        gr.record_connector(toggle("Vercel", True))
+        _, out = self.cli(["status"])
+        self.assertIn("connector on: Vercel", out)
+
+
+class TestInstallConnectors(Base):
+    def args(self):
+        import argparse
+        return argparse.Namespace(registry=None, dry_run=False, yes=True, uninstall=False)
+
+    def pt_groups(self):
+        s = json.loads((self.tmp / "settings.json").read_text(encoding="utf-8"))
+        return s["hooks"]["PostToolUse"]
+
+    def test_fresh_install_has_new_matcher(self):
+        with redirect_stdout(io.StringIO()):
+            install.install(self.args())
+        groups = self.pt_groups()
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["matcher"], "Bash|PowerShell|" + TOGGLE_TOOL)
+
+    def test_reinstall_updates_old_matcher_in_place(self):
+        s = {"skillOverrides": {}, "hooks": {"PostToolUse": [
+            {"matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": install.hook_cmd("posttool"), "timeout": 30}]},
+            {"matcher": "Write", "hooks": [{"type": "command", "command": "other-tool", "timeout": 5}]}]}}
+        (self.tmp / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            install.install(self.args())
+        groups = self.pt_groups()
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["matcher"], "Bash|PowerShell|" + TOGGLE_TOOL)
+        self.assertEqual(groups[1]["matcher"], "Write")
+
+    def test_uninstall_still_removes_hook(self):
+        with redirect_stdout(io.StringIO()):
+            install.install(self.args())
+            install.uninstall()
+        self.assertEqual(self.pt_groups(), [])
+
+    def test_registry_without_connectors_gets_them(self):
+        reg = self.registry()
+        reg.pop("connectors", None)
+        reg["notes"] = ["mine"]
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            install.install(self.args())
+        example = json.loads((ROOT / "registry.example.json").read_text(encoding="utf-8"))
+        new = self.registry()
+        self.assertEqual(new["connectors"], example["connectors"])
+        self.assertEqual(new["notes"], ["mine"])
+        self.assertIn("connectors", buf.getvalue())
+
+    def test_registry_with_connectors_untouched(self):
+        reg = self.registry()
+        reg["connectors"] = [{"name": "Mine", "gate": "g", "route": "toggle", "ids": []}]
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            install.install(self.args())
+        self.assertEqual(self.registry()["connectors"], reg["connectors"])
+
+
 def jl(path: Path, *records) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")

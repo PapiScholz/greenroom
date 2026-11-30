@@ -135,6 +135,7 @@ def load_registry() -> dict:
     reg.setdefault("families", [])
     reg.setdefault("keep_visible", [])
     reg.setdefault("pending", [])
+    reg.setdefault("connectors", [])
     return reg
 
 
@@ -434,7 +435,40 @@ def suggestions(cwd: Path, reg: dict) -> list:
     return out
 
 
-def session_text(cwd: Path, sync_notes: list) -> str:
+def connectors_text(reg: dict) -> str:
+    """One map line about heavy claude.ai connectors, built from registry["connectors"]; "" when there are none."""
+    conns = [c for c in reg.get("connectors") or [] if isinstance(c, dict) and c.get("name")]
+    cli = [c for c in conns if c.get("route") == "cli"]
+    tog = [c for c in conns if c.get("route") == "toggle"]
+    parts = []
+    if cli:
+        how = ", ".join(f"`{c.get('cli', 'the CLI')}` via `{c.get('gate', '?')}`" for c in cli)
+        parts.append(f"{', '.join(c['name'] for c in cli)} -> never turn them on; use the CLI from their gate ({how}).")
+    if tog:
+        parts.append(f"{', '.join(c['name'] for c in tog)} -> if a task needs one, turn it on with "
+                     "set_session_connector_enabled (works from the next turn) and turn it off before the task ends: "
+                     "the switch is also the default for new sessions.")
+    if not parts:
+        return ""
+    return ("Heavy claude.ai connectors stay OFF (each one loads dozens of tools into every session): "
+            + " ".join(parts))
+
+
+def leak_lines(state: dict, session_id) -> list:
+    """One LEAK line per connector left on by a different session."""
+    out = []
+    for name, e in (state.get("connectors_on") or {}).items():
+        if not isinstance(e, dict) or e.get("session") == session_id:
+            continue
+        day = str(e.get("at", ""))[:10] or "unknown date"
+        repo = Path(str(e.get("cwd") or "")).name or "unknown"
+        out.append(f"LEAK: {name} was turned on by an earlier session ({day}, repo {repo}) and never turned off, "
+                   "so it is on in this session too. Turn it off now with set_session_connector_enabled unless "
+                   "this request needs it; tell the user in one line.")
+    return out
+
+
+def session_text(cwd: Path, sync_notes: list, session_id=None) -> str:
     reg = load_registry()
     inv = inventory()
     ov = read_json(paths()["settings"], {}).get("skillOverrides", {})
@@ -448,6 +482,10 @@ def session_text(cwd: Path, sync_notes: list) -> str:
     ]
     if reg.get("notes"):
         lines.extend(reg["notes"])
+    ctext = connectors_text(reg)
+    if ctext:
+        lines.append(ctext)
+    lines.extend(leak_lines(read_json(paths()["state"], {}), session_id))
     deps = detect(cwd)
     relevant = []
     for fam in reg["families"]:
@@ -472,6 +510,39 @@ def session_text(cwd: Path, sync_notes: list) -> str:
     if problems or orphans:
         lines.append(f"WARNING map out of date: {len(orphans)} orphans, {len(problems)} problems. Tell the user and run `greenroom.py check`.")
     return "\n".join(lines)
+
+
+CONNECTOR_TOOL_SUFFIX = "set_session_connector_enabled"
+
+
+def record_connector(payload) -> None:
+    """Track claude.ai connectors left on: enabled -> remember who turned it on, disabled -> forget. Never raises."""
+    try:
+        from datetime import datetime, timezone
+        inp = payload.get("tool_input")
+        arg = inp.get("connector")
+        if not isinstance(arg, str) or not arg.strip():
+            return
+        arg = arg.strip()
+        name = arg
+        for c in load_registry().get("connectors", []):
+            if isinstance(c, dict) and (arg.lower() == str(c.get("name", "")).lower() or arg in (c.get("ids") or [])):
+                name = c["name"]
+                break
+        p = paths()["state"]
+        state = read_json(p, {"managed_overrides": {}})
+        on = state.setdefault("connectors_on", {})
+        if inp.get("enabled") is True:
+            on[name] = {"session": payload.get("session_id"),
+                        "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                        "cwd": payload.get("cwd")}
+        elif inp.get("enabled") is False:
+            on.pop(name, None)
+        else:
+            return
+        write_json(p, state)
+    except (Exception, SystemExit):  # SystemExit: load_registry exits when there is no registry; a hook must not fail
+        return
 
 
 # ---------------------------------------------------------------- usage (reads Claude Code transcripts)
@@ -1049,7 +1120,7 @@ def main(argv: list) -> int:
             notes = sync()
         except Exception as e:  # the map must come out even if maintenance fails
             notes = [f"ERROR in sync: {e}"]
-        print(hook_output("SessionStart", session_text(cwd, notes)))
+        print(hook_output("SessionStart", session_text(cwd, notes, payload.get("session_id"))))
         try:
             record_install(payload.get("session_id"))
         except Exception:  # dating the install is a nicety; it must never break the map
@@ -1057,6 +1128,9 @@ def main(argv: list) -> int:
         return 0
     if cmd == "posttool":
         payload = read_stdin_json()
+        if str(payload.get("tool_name", "")).endswith(CONNECTOR_TOOL_SUFFIX):
+            record_connector(payload)
+            return 0
         command = str((payload.get("tool_input") or {}).get("command", ""))
         if INSTALL_RE.search(command):
             notes = sync()
@@ -1094,6 +1168,9 @@ def main(argv: list) -> int:
         if twice:
             print(f"  visible and also in a family ({len(twice)}): {doubled_text(twice)}")
             print("    remove them from keep_visible to leave them only behind their gate")
+        for name, e in (read_json(paths()["state"], {}).get("connectors_on") or {}).items():
+            e = e if isinstance(e, dict) else {}
+            print(f"  connector on: {name} (session {e.get('session')}, {e.get('at')}, {e.get('cwd')})")
         return 0
     print(__doc__)
     return 2
