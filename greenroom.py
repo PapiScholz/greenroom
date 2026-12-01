@@ -125,24 +125,43 @@ def inventory() -> dict:
     return inv
 
 
-def names_of(fm: dict) -> list:
+def folder_of(fm: dict) -> str:
+    return fm["path"].parent.name if fm.get("path") else fm["name"]
+
+
+def clashes(fm: dict, inv: dict | None) -> bool:
+    """True when the skill's folder differs from its name and another skill of inv is named like that folder:
+    an override under the folder would hide that other skill too."""
+    folder = folder_of(fm)
+    return folder != fm["name"] and bool(inv) and any(o["name"] == folder for o in inv.values() if o is not fm)
+
+
+def names_of(fm: dict, inv: dict | None = None) -> list:
     """Every name Claude Code answers to for this skill: the frontmatter name, plus the folder when it differs.
-    An override written under only one of them left the skill visible to the model."""
-    folder = fm["path"].parent.name if fm.get("path") else fm["name"]
-    return [fm["name"]] if folder == fm["name"] else [fm["name"], folder]
+    An override written under only one of them left the skill visible to the model. With inv, a folder that is
+    another skill's name is left out (see clashes)."""
+    folder = folder_of(fm)
+    if folder == fm["name"] or clashes(fm, inv):
+        return [fm["name"]]
+    return [fm["name"], folder]
 
 
-def state_of(fm: dict, overrides: dict) -> str:
+def state_of(fm: dict, overrides: dict, inv: dict | None = None) -> str:
     """The effective state: hidden only when every name of the skill is hidden."""
     if fm["dmi"]:
         return "dmi"
-    states = [overrides.get(n, "on") for n in names_of(fm)]
+    states = [overrides.get(n, "on") for n in names_of(fm, inv)]
     return next((s for s in states if s not in HIDDEN), states[0])
 
 
-def hidden_anywhere(fm: dict, overrides: dict) -> bool:
+def hidden_anywhere(fm: dict, overrides: dict, inv: dict | None = None) -> bool:
     """True when any name of the skill is hidden (for gates, which must be visible under all of them)."""
-    return not fm["dmi"] and any(overrides.get(n) in HIDDEN for n in names_of(fm))
+    return not fm["dmi"] and any(overrides.get(n) in HIDDEN for n in names_of(fm, inv))
+
+
+def command_aliases(inv: dict) -> dict:
+    """{frontmatter name: folder} for skills whose /command differs from their folder (the registry key)."""
+    return {fm["name"]: d for d, fm in inv.items() if fm["name"] != d}
 
 
 def load_registry() -> dict:
@@ -287,8 +306,8 @@ def build(reg: dict, inv: dict) -> list:
     keep = set(reg.get("keep_visible", []))
     for k in keep:
         fm = inv.get(k)
-        if fm and any(n in ov for n in names_of(fm)):
-            for n in names_of(fm):
+        if fm and any(n in ov for n in names_of(fm, inv)):
+            for n in names_of(fm, inv):
                 if n in ov:
                     set_override(n, None)
             notes.append(f"visible (keep_visible): {k}")
@@ -308,14 +327,16 @@ def build(reg: dict, inv: dict) -> list:
             fm = inv.get(s)
             if not fm or fm["dmi"] or s == gate or s in keep:
                 continue
-            missing = [n for n in names_of(fm) if ov.get(n) != HIDE]
+            missing = [n for n in names_of(fm, inv) if ov.get(n) != HIDE]
             if missing:
+                if clashes(fm, inv):
+                    notes.append(f"name clash: folder {s} is another skill's name; {s} is hidden only as {fm['name']}")
                 for n in missing:
                     set_override(n, HIDE)
                 notes.append(f"hidden (still in /): {', '.join(missing)}")
         gfm = inv.get(gate)
-        if gfm and hidden_anywhere(gfm, ov):
-            for n in names_of(gfm):
+        if gfm and hidden_anywhere(gfm, ov, inv):
+            for n in names_of(gfm, inv):
                 if ov.get(n) in HIDDEN:
                     set_override(n, None)
             notes.append(f"gate made visible: {gate}")
@@ -394,7 +415,7 @@ def check() -> tuple:
         gate = inv.get(fam["gate"])
         if not gate:
             problems.append(f"missing gate: {fam['gate']}")
-        elif hidden_anywhere(gate, ov):
+        elif hidden_anywhere(gate, ov, inv):
             problems.append(f"gate is hidden (nobody can see it): {fam['gate']}")
         text = gate["path"].read_text(encoding="utf-8") if gate else ""
         appendix = paths()["skills"] / fam["gate"] / "references" / "skills-added.md"
@@ -409,7 +430,7 @@ def check() -> tuple:
                 problems.append(f"[{fam['id']}] hand-written gate {fam['gate']} does not mention: {s}")
     orphans = [
         d for d, fm in inv.items()
-        if state_of(fm, ov) in HIDDEN and d not in covered and d not in gates
+        if state_of(fm, ov, inv) in HIDDEN and d not in covered and d not in gates
     ]
     for c in reg.get("connectors") or []:
         if not isinstance(c, dict):
@@ -535,7 +556,7 @@ def session_text(cwd: Path, sync_notes: list, session_id=None) -> str:
     reg = load_registry()
     inv = inventory()
     ov = read_json(paths()["settings"], {}).get("skillOverrides", {})
-    hidden = sum(1 for fm in inv.values() if state_of(fm, ov) in HIDDEN)
+    hidden = sum(1 for fm in inv.values() if state_of(fm, ov, inv) in HIDDEN)
     lines = [
         f"SKILL MAP (greenroom) — {hidden} skills are hidden from you to save context: they are NOT in your skill listing, "
         "but they exist. Use them through their gate, a visible skill that reads them from disk; each gate's description says what it covers. "
@@ -1073,7 +1094,11 @@ def usage(since: str | None = None, all_sessions: bool = False) -> dict:
     reg = load_registry()
     idx = index_registry(reg)
     sessions = load_sessions(since, local_skill_re())
+    # /name and the Skill tool use the frontmatter name; the registry keys skills by folder
+    alias = command_aliases(inventory())
     for s in sessions.values():
+        s["events"] = [(ts, kind, alias.get(name, name) if kind in ("skill", "command") else name, sub)
+                       for ts, kind, name, sub in s["events"]]
         s["touches"] = touches(s["events"], idx)
     interactive, other = [], Counter()
     for s in sessions.values():
@@ -1439,7 +1464,7 @@ def main(argv: list) -> int:
         for fam in families(reg):
             print(f"  {fam['gate']:<22} {len(fam['skills']):>3} skills  {fam['title']}")
         print(f"  keep_visible: {len(reg['keep_visible'])}   pending: {len(reg['pending'])}")
-        print(f"  hidden: {sum(1 for fm in inv.values() if state_of(fm, ov) in HIDDEN)}")
+        print(f"  hidden: {sum(1 for fm in inv.values() if state_of(fm, ov, inv) in HIDDEN)}")
         twice = doubled(reg, inv)
         if twice:
             print(f"  visible and also in a family ({len(twice)}): {doubled_text(twice)}")

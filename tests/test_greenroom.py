@@ -89,6 +89,35 @@ class TestSync(Base):
         gr.sync()
         self.assertNotIn("my-workflow", self.overrides())
 
+    def test_keep_visible_with_two_names_is_unhidden_under_both(self):
+        skill(self.tmp, "kv-dir", "Debug and review code with a git commit workflow for agent planning.", name="kv-name")
+        reg = self.registry()
+        reg["keep_visible"] = ["kv-dir"]
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        hide = "user-invocable-only"
+        (self.tmp / "settings.json").write_text(json.dumps({"skillOverrides": {"kv-dir": hide, "kv-name": hide}}), encoding="utf-8")
+        gr.sync()
+        self.assertNotIn("kv-dir", self.overrides())
+        self.assertNotIn("kv-name", self.overrides())
+
+    def test_folder_name_that_is_another_skills_name_is_not_used_as_a_key(self):
+        # Folder a-dir holds a skill named a-tool; another skill, kept visible, is named a-dir. Hiding the first one
+        # under its folder name too would hide the second, and keep_visible would fight the family on every sync.
+        skill(self.tmp, "a-dir", "Build GSAP scroll animations with ScrollTrigger and spring easing.", name="a-tool")
+        skill(self.tmp, "a-tool-x", "x", name="a-dir")
+        reg = self.registry()
+        reg["keep_visible"] = ["a-tool-x"]
+        (self.tmp / "greenroom" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        notes = gr.sync()
+        ov = self.overrides()
+        self.assertEqual(ov.get("a-tool"), "user-invocable-only")
+        self.assertNotIn("a-dir", ov)
+        self.assertTrue(any("a-dir" in n and "clash" in n for n in notes))
+        inv = gr.inventory()
+        self.assertEqual(gr.names_of(inv["a-dir"], inv), ["a-tool"])
+        self.assertEqual(gr.state_of(inv["a-dir"], ov, inv), "user-invocable-only")
+        self.assertEqual(gr.sync(), [])  # stable: nothing flips back and forth
+
     def test_deleted_skill_is_pruned_from_registry(self):
         skill(self.tmp, "vitest-patterns", "Vitest and Jest test patterns, flaky test fixes, e2e with Playwright.")
         gr.sync()
@@ -747,6 +776,17 @@ class TestUsage(Base):
         self.assertEqual(r["gates"]["gate-infra"]["entries"], 1)
         self.assertEqual(r["user_commands"], {"lottie-maker": 1, "prisma-cli": 1})
         self.assertNotIn("gsap-scroll", [o["skill"] for o in r["reads_outside_gate"]])
+
+    def test_hidden_command_typed_with_the_frontmatter_name_is_counted(self):
+        # /anim-tool is the command of the skill in folder anim-dir: it counts under the folder and enters its gate
+        skill(self.tmp, "anim-dir", "Create Lottie animation JSON with keyframe motion.", name="anim-tool")
+        gr.sync()
+        jl(self.tmp / "projects" / "C--repo" / "s6.jsonl",
+           user("2026-10-14T09:00:00.000Z", "<command-message>anim-tool</command-message>\n<command-name>/anim-tool</command-name>"))
+        r = gr.usage("2026-10-10")
+        self.assertEqual(r["user_commands"].get("anim-dir"), 1)
+        self.assertNotIn("anim-tool", r["user_commands"])
+        self.assertEqual(r["gates"]["gate-motion"]["via_hidden_command"], 1)
 
     def test_skill_reads_only_count_local_reads(self):
         sk = str(self.tmp / "skills")
