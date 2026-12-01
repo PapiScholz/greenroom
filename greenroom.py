@@ -125,10 +125,24 @@ def inventory() -> dict:
     return inv
 
 
+def names_of(fm: dict) -> list:
+    """Every name Claude Code answers to for this skill: the frontmatter name, plus the folder when it differs.
+    An override written under only one of them left the skill visible to the model."""
+    folder = fm["path"].parent.name if fm.get("path") else fm["name"]
+    return [fm["name"]] if folder == fm["name"] else [fm["name"], folder]
+
+
 def state_of(fm: dict, overrides: dict) -> str:
+    """The effective state: hidden only when every name of the skill is hidden."""
     if fm["dmi"]:
         return "dmi"
-    return overrides.get(fm["name"], "on")
+    states = [overrides.get(n, "on") for n in names_of(fm)]
+    return next((s for s in states if s not in HIDDEN), states[0])
+
+
+def hidden_anywhere(fm: dict, overrides: dict) -> bool:
+    """True when any name of the skill is hidden (for gates, which must be visible under all of them)."""
+    return not fm["dmi"] and any(overrides.get(n) in HIDDEN for n in names_of(fm))
 
 
 def load_registry() -> dict:
@@ -273,8 +287,10 @@ def build(reg: dict, inv: dict) -> list:
     keep = set(reg.get("keep_visible", []))
     for k in keep:
         fm = inv.get(k)
-        if fm and fm["name"] in ov:
-            set_override(fm["name"], None)
+        if fm and any(n in ov for n in names_of(fm)):
+            for n in names_of(fm):
+                if n in ov:
+                    set_override(n, None)
             notes.append(f"visible (keep_visible): {k}")
 
     for fam in families(reg):
@@ -292,12 +308,16 @@ def build(reg: dict, inv: dict) -> list:
             fm = inv.get(s)
             if not fm or fm["dmi"] or s == gate or s in keep:
                 continue
-            if ov.get(fm["name"]) != HIDE:
-                set_override(fm["name"], HIDE)
-                notes.append(f"hidden (still in /): {fm['name']}")
+            missing = [n for n in names_of(fm) if ov.get(n) != HIDE]
+            if missing:
+                for n in missing:
+                    set_override(n, HIDE)
+                notes.append(f"hidden (still in /): {', '.join(missing)}")
         gfm = inv.get(gate)
-        if gfm and ov.get(gfm["name"]) in HIDDEN:
-            set_override(gfm["name"], None)
+        if gfm and hidden_anywhere(gfm, ov):
+            for n in names_of(gfm):
+                if ov.get(n) in HIDDEN:
+                    set_override(n, None)
             notes.append(f"gate made visible: {gate}")
 
     if not reg.get("pending"):
@@ -374,7 +394,7 @@ def check() -> tuple:
         gate = inv.get(fam["gate"])
         if not gate:
             problems.append(f"missing gate: {fam['gate']}")
-        elif state_of(gate, ov) in HIDDEN:
+        elif hidden_anywhere(gate, ov):
             problems.append(f"gate is hidden (nobody can see it): {fam['gate']}")
         text = gate["path"].read_text(encoding="utf-8") if gate else ""
         appendix = paths()["skills"] / fam["gate"] / "references" / "skills-added.md"

@@ -129,10 +129,29 @@ class TestSync(Base):
         gr.sync()
         self.assertNotIn("manual-anim", self.overrides())
 
-    def test_override_uses_frontmatter_name_not_folder(self):
+    def test_override_covers_frontmatter_name_and_folder_when_they_differ(self):
+        # Claude Code also answers to the folder name; hiding only the frontmatter name leaked these skills.
         skill(self.tmp, "folder-x", "GSAP scroll animation motion.", name="Pretty Name")
         gr.sync()
         self.assertEqual(self.overrides().get("Pretty Name"), "user-invocable-only")
+        self.assertEqual(self.overrides().get("folder-x"), "user-invocable-only")
+
+    def test_skill_hidden_under_one_key_only_counts_as_visible_and_sync_completes_it(self):
+        skill(self.tmp, "folder-x", "GSAP scroll animation motion.", name="Pretty Name")
+        gr.sync()
+        s = json.loads((self.tmp / "settings.json").read_text(encoding="utf-8"))
+        del s["skillOverrides"]["folder-x"]  # the state an older greenroom left behind
+        (self.tmp / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        fm = gr.inventory()["folder-x"]
+        self.assertEqual(gr.state_of(fm, s["skillOverrides"]), "on")
+        gr.sync()
+        self.assertEqual(self.overrides().get("folder-x"), "user-invocable-only")
+
+    def test_gate_hidden_under_its_folder_name_is_a_problem(self):
+        skill(self.tmp, "gate-dir", "Gate.", name="gate-motion")
+        self.assertEqual(gr.names_of(gr.inventory()["gate-dir"]), ["gate-motion", "gate-dir"])
+        self.assertEqual(gr.state_of(gr.inventory()["gate-dir"], {"gate-dir": "user-invocable-only"}), "on")
+        self.assertTrue(gr.hidden_anywhere(gr.inventory()["gate-dir"], {"gate-dir": "user-invocable-only"}))
 
     def test_close_race_is_flagged_in_the_sync_note(self):
         # motion: gsap, scroll, animat = 3; design: ui, layout = 2
